@@ -1,0 +1,8 @@
+# LaTeX intermediates — REPORT.pdf is built from REPORT.tex
+REPORT.aux
+REPORT.log
+REPORT.out
+REPORT.toc
+pass1.txt
+pass2.txt
+pdflatex_out.txt
