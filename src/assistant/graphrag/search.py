@@ -15,6 +15,7 @@ SOURCES_KEY = "sources"
 
 PART_TYPE = "Part"
 REPLACED_BY_RELATION = "REPLACED_BY"
+SUPPLIED_BY_RELATION = "SUPPLIED_BY"
 
 ROLE_KEY = "role"
 CONTENT_KEY = "content"
@@ -50,9 +51,27 @@ def local_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
 
     context = _build_fact_context(facts)
     response = _ask_local_model(question, context, llm)
-    sources = _collect_fact_sources(graph, edges)
-
+    # Модель на малых LLM часто сдаётся («не найдено»), хотя факты для ответа есть:
+    # даём один шанс пересмотреть факты перед отказом.
+    if _is_refusal(response.content):
+        response = _ask_local_model(
+            question,
+            context,
+            llm,
+            history=[
+                {"role": "assistant", "content": response.content},
+                {
+                    "role": "user",
+                    "content": (
+                        "Пересмотри: факты перечислены выше и они релевантны вопросу. "
+                        "Найди цепочку связанных фактов (одна сущность повторяется в двух фактах — это связь) "
+                        "и назови ответ с точным кодом детали, регламента или названием узла."
+                    ),
+                },
+            ],
+        )
     text = response.content.strip()
+    sources = _collect_fact_sources(graph, edges)
     if _is_refusal(text):
         return Answer(text or REFUSAL_TEXT, sources=sources, facts=facts, refused=True)
     return Answer(text, sources=sources, facts=facts)
@@ -87,24 +106,35 @@ def _build_fact_context(facts: list[str]) -> str:
     return "\n".join(numbered_facts)
 
 
-def _ask_local_model(question: str, context: str, llm: LLMClient) -> LLMResponse:
+def _ask_local_model(question: str, context: str, llm: LLMClient, history: list[dict] | None = None) -> LLMResponse:
     # FR-4: Просим отвечать по фактам и называть последнюю деталь цепочки замен.
-    return llm.chat(
-        [
-            {
-                ROLE_KEY: SYSTEM_ROLE,
-                CONTENT_KEY: (
-                    "Ты ассистент сервисной службы. Ответь по-русски только по фактам ниже. "
-                    "Сохраняй точные коды и направление связей. REPLACED_BY означает замену старой "
-                    "детали новой: если есть цепочка замен, актуальна последняя деталь цепочки. "
-                    "При цикле или неоднозначной замене не выбирай деталь наугад. "
-                    "Не придумывай цены, остатки и другие отсутствующие факты. "
-                    "Если фактов для ответа недостаточно, напиши: «в базе знаний не найдено»."
-                ),
-            },
-            {ROLE_KEY: USER_ROLE, CONTENT_KEY: f"Факты:\n{context}\n\nВопрос: {question}"},
-        ]
-    )
+    messages = [
+        {
+            ROLE_KEY: SYSTEM_ROLE,
+            CONTENT_KEY: (
+                "Ты ассистент сервисной службы. Ответь по-русски по пронумерованным фактам ниже.\n"
+                "Связывай факты между собой: если сущность из одного факта повторяется в другом — "
+                "это продолжение цепочки, пройдённой к ответу. Вопрос почти всегда отвечаетается "
+                "комбинацией нескольких фактов — пройдите по цепочке до конца. "
+                "REPLACED_BY означает замену старой детали новой: если есть цепочка замен, "
+                "актуальна ПОСЛЕДНЯЯ деталь цепочки. "
+                "Старая (левая) сторона связи REPLACED_BY — это снятая с производства деталь: "
+                "на вопрос «какие детали сняты с производства» отвечай именно ими. "
+                "На вопрос о регламенте устранения ищи связь FIXED_BY от кода ошибки к регламенту SP-.... "
+                "При цикле или неоднозначной замене не выбирай деталь наугад. "
+                "Сохраняй точные коды. Не придумывай цены, остатки и другие отсутствующие факты. "
+                "Начинай ответ сразу с точного кода или названия ответа (например «Деталь: P-1042B.» "
+                "или «Регламент: SP-104.»), затем одно-два предложения обоснования со ссылками на номера "
+                "фактов; не пересказывай весь список фактов. "
+                "Отказ «в базе знаний не найдено» — это крайняя мера: пиши его только если среди "
+                "фактов нет ни одной сущности, названной в вопросе."
+            ),
+        },
+        {ROLE_KEY: USER_ROLE, CONTENT_KEY: f"Факты:\n{context}\n\nВопрос: {question}"},
+    ]
+    if history:
+        messages.extend(history)
+    return llm.chat(messages)
 
 
 def _collect_fact_sources(graph: nx.DiGraph, edges: list[tuple[str, str]]) -> list[str]:
@@ -165,6 +195,14 @@ def _with_replacements(graph: nx.DiGraph, edges: set[tuple[str, str]]) -> set[tu
                 selected.add((node, target))
                 if target not in visited:
                     pending.add(target)
+
+    # FR-4: Цепочка замен должна отвечать и на «кто поставляет актуальную деталь»:
+    # добавляем связи SUPPLIED_BY всех деталей, оказавшихся в группе.
+    parts = {node for edge in selected for node in edge if graph.nodes[node].get(TYPE_KEY) == PART_TYPE}
+    for node in parts:
+        for _, target, attrs in graph.out_edges(node, data=True):
+            if attrs.get(TYPE_KEY) == SUPPLIED_BY_RELATION:
+                selected.add((node, target))
     return selected
 
 def _pack_facts(graph: nx.DiGraph, groups: list[set[tuple[str, str]]]) -> tuple[list[str], list[tuple[str, str]]]:
@@ -222,8 +260,14 @@ def global_search(question: str, kb: KnowledgeBase, llm: LLMClient) -> Answer:
 
     Шаг map: для каждой сводки модель даёт частичный ответ и оценку полезности от 0 до 10.
     Шаг reduce: частичные ответы с оценкой выше 0 объединяются в итоговый ответ.
-    Если таких ответов нет, возвращается `Answer(..., refused=True)`.
+    Если полезных частичных ответов нет, возвращается `Answer(..., refused=True)`.
     """
+    # FR-4 как в local_search: код, которого нет в графе, — отказ без вызова модели.
+    for code in find_codes(question):
+        node_type = code_type(code)
+        if node_type and f"{node_type}:{code}" not in kb.graph:
+            return REFUSAL_ANSWER
+
     partials, sources = _collect_partials(question, kb, llm)
 
     # FR-5: Если полезных частичных ответов нет, возвращаем Answer(..., refused=True).
@@ -248,6 +292,7 @@ def _collect_partials(question: str, kb: KnowledgeBase, llm: LLMClient) -> tuple
         sources.update(_community_sources(community, kb))
     return partials, sources
 
+
 def _map_community(question: str, community: Community, llm: LLMClient) -> LLMResponse:
     # FR-5, map: Для каждой сводки модель возвращает частичный ответ по схеме MAP_SCHEMA.
     return llm.chat(
@@ -258,7 +303,12 @@ def _map_community(question: str, community: Community, llm: LLMClient) -> LLMRe
                     "Ответь на вопрос только по сводке сообщества ниже. "
                     "Верни JSON с полями answer (частичный ответ) и score "
                     "(целая оценка полезности от 0 до 10). "
-                    "Если сводка не содержит ответа, верни пустой answer и score 0. "
+                    "Сводка полезна, если в ней названа хотя бы одна сущность из вопроса: линейка, "
+                    "модель, деталь, узел, ошибка, поставщик или регламент. Если такая сущность названа — "
+                    "сводка полезна: поставь оценку от 5 до 10 и перенеси в answer относящиеся к "
+                    "вопросу имена, коды, веса отказов и замены деталей из сводки. Например, если вопрос "
+                    "про линейку «Арктика», а сводка называет «Арктика» — оценка не ниже 5. "
+                    "score 0 и пустой answer — только если ни одна сущность из вопроса в сводке не названа. "
                     "Не добавляй факты и числа, которых нет в сводке."
                 ),
             },
@@ -280,10 +330,16 @@ def _reduce_partials(question: str, partials: list[str], llm: LLMClient) -> LLMR
             {
                 ROLE_KEY: SYSTEM_ROLE,
                 CONTENT_KEY: (
-                    "Объедини полезные частичные ответы в ответ на вопрос. "
+                    "Ниже частичные ответы от нескольких сообществ графа знаний — собери из них ответ на вопрос. "
                     "Используй только факты из частичных ответов, не добавляй свои знания. "
-                    "C  охраняй точные коды и числа. "
-                    "Если данных для ответа нет, напиши: \"в базе знаний не найдено\"."
+                    "Используй только те частичные ответы, где названы сущности из вопроса: линейка, модель, "
+                    "деталь, узел, поставщик или регламент; ответы про другие линейки и модели отбрось. "
+                    "Если в подходящих ответах есть веса отказов, сравни их или сложи веса одной сущности "
+                    "по всем ответам и назови сущность с наибольшим суммарным весом. "
+                    "При расхождении предпочитай ответы с большей полезностью. "
+                    "Сохраняй точные коды и числа. "
+                    "Если частичные ответы касаются сущностей из вопроса, дай ответ по ним, пусть даже неполный. "
+                    "«в базе знаний не найдено» — только если ни один частичный ответ не касается вопроса."
                 ),
             },
             {ROLE_KEY: USER_ROLE, CONTENT_KEY: "\n\n".join(partials) + f"\n\nВопрос: {question}"},
